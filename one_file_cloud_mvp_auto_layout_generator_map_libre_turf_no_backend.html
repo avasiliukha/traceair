@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Auto Layout Generator (MVP)</title>
+  <style>
+    html, body { height: 100%; margin: 0; font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    #app { display: grid; grid-template-columns: 340px 1fr; height: 100%; }
+    #panel { padding: 14px; border-right: 1px solid #eee; overflow: auto; }
+    #map { position: relative; }
+    #map #maplibre { position: absolute; inset: 0; }
+    fieldset { border: 1px solid #e5e7eb; border-radius: 12px; margin: 10px 0; }
+    legend { font-weight: 600; padding: 0 6px; }
+    label { display: block; margin: 6px 0 4px; font-size: 12px; color: #374151; }
+    input, select, button { width: 100%; padding: 8px 10px; border: 1px solid #e5e7eb; border-radius: 10px; }
+    button { cursor: pointer; font-weight: 600; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .badge { display:inline-block; font-size: 11px; background:#eef2ff; color:#3730a3; padding:2px 8px; border-radius: 999px; }
+    .hint { font-size: 12px; color:#6b7280; }
+    .ok { color:#047857 }
+    .warn { color:#b45309 }
+    .err { color:#b91c1c }
+    .hr { height:1px; background:#eee; margin:10px 0 }
+  </style>
+  <!-- MapLibre GL -->
+  <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
+  <!-- MapLibre Draw (fork of mapbox-gl-draw) -->
+  <link href="https://cdn.jsdelivr.net/npm/mapbox-gl-draw@1.5.0/dist/mapbox-gl-draw.css" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/mapbox-gl-draw@1.5.0/dist/mapbox-gl-draw.js"></script>
+  <!-- Turf.js -->
+  <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6.5.0/turf.min.js"></script>
+  <!-- polygon-clipping (martinez) for boolean ops in browser) -->
+  <script src="https://cdn.jsdelivr.net/npm/polygon-clipping@0.16.6/dist/polygon-clipping.min.js"></script>
+</head>
+<body>
+  <div id="app">
+    <div id="panel">
+      <h2>Auto Layout Generator <span class="badge">MVP</span></h2>
+      <p class="hint">One-file demo you can deploy to Vercel/Netlify as static hosting. No backend.</p>
+
+      <fieldset>
+        <legend>1) Site / Parcel</legend>
+        <button id="drawBtn">Draw lot polygon</button>
+        <div class="hint">Use the polygon tool on the map (left toolbar) or paste WKT:</div>
+        <label>Paste WKT (POLYGON...)</label>
+        <textarea id="wktInput" rows="3" placeholder="POLYGON((...))" style="width:100%;border-radius:10px;border:1px solid #e5e7eb;padding:8px"></textarea>
+        <button id="addWktBtn">Add WKT polygon</button>
+      </fieldset>
+
+      <fieldset>
+        <legend>2) Product Level</legend>
+        <select id="level">
+          <option value="economy">Economy</option>
+          <option value="mid">Mid</option>
+          <option value="luxury">Luxury</option>
+        </select>
+        <div class="row">
+          <div>
+            <label>Min lot area (m²)</label>
+            <input id="minArea" type="number" value="500" />
+          </div>
+          <div>
+            <label>Min lot width (m)</label>
+            <input id="minWidth" type="number" value="12" />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Street ROW (m)</label>
+            <input id="rowWidth" type="number" value="18" />
+          </div>
+          <div>
+            <label>Target block length (m)</label>
+            <input id="blockLen" type="number" value="160" />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Grid angle (°)</label>
+            <input id="angle" type="number" value="0" />
+          </div>
+          <div>
+            <label>Lot max depth (m)</label>
+            <input id="maxDepth" type="number" value="60" />
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>3) Restricted Areas</legend>
+        <div class="hint">NFHL (FEMA flood) + NWI (USFWS wetlands). We will avoid these with an extra buffer.</div>
+        <div class="row">
+          <div>
+            <label>Wetlands buffer (m)</label>
+            <input id="wetBuf" type="number" value="15" />
+          </div>
+          <div>
+            <label>Flood buffer (m)</label>
+            <input id="floodBuf" type="number" value="15" />
+          </div>
+        </div>
+        <button id="fetchConstraintsBtn">Fetch constraints for current lot</button>
+        <div id="constraintsStatus" class="hint"></div>
+      </fieldset>
+
+      <fieldset>
+        <legend>4) Generate</legend>
+        <button id="genBtn">Generate Layout</button>
+        <div class="hr"></div>
+        <button id="exportBtn">Export GeoJSON</button>
+        <div id="metrics" class="hint"></div>
+      </fieldset>
+
+      <p class="hint">Data sources: FEMA NFHL (flood) + USFWS NWI (wetlands). Client-side only.</p>
+    </div>
+
+    <div id="map">
+      <div id="maplibre"></div>
+    </div>
+  </div>
+
+  <script>
+    // --- Helpers: meters <-> degrees (rough) ---
+    const metersToDegrees = (m, lat=40) => m / (111320 * Math.cos(lat * Math.PI/180));
+
+    // --- Init MapLibre ---
+    const map = new maplibregl.Map({
+      container: 'maplibre',
+      style: 'https://demotiles.maplibre.org/style.json',
+      center: [-97.5, 39.8], // US centroid
+      zoom: 4
+    });
+
+    map.addControl(new maplibregl.NavigationControl(), 'top-right');
+
+    // Draw control
+    const Draw = new MapboxDraw({
+      displayControlsDefault: false,
+      controls: {
+        polygon: true, trash: true
+      }
+    });
+    map.addControl(Draw, 'top-left');
+
+    // Layers for outputs
+    let lotId = null; // Feature id of the drawn lot polygon (GeoJSON id)
+    const SRC = {
+      lot: 'src-lot',
+      wetlands: 'src-wetlands',
+      floods: 'src-floods',
+      restricted: 'src-restricted',
+      streets: 'src-streets',
+      roadsROW: 'src-roads',
+      blocks: 'src-blocks'
+    };
+
+    function addBlankSources() {
+      const sources = [SRC.lot, SRC.wetlands, SRC.floods, SRC.restricted, SRC.streets, SRC.roadsROW, SRC.blocks];
+      for (const id of sources) {
+        if (!map.getSource(id)) {
+          map.addSource(id, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+        }
+      }
+      // styles
+      const addLine = (id, color, width=1) => {
+        if (!map.getLayer(id)) map.addLayer({ id, type:'line', source:id.replace('layer-',''), paint:{'line-color': color, 'line-width': width} });
+      }
+      const addFill = (id, source, color, opacity=0.2) => {
+        if (!map.getLayer(id)) map.addLayer({ id, type:'fill', source, paint:{'fill-color': color, 'fill-opacity': opacity} });
+      }
+      // lot
+      if (!map.getLayer('layer-lot')) map.addLayer({ id:'layer-lot', type:'fill', source:SRC.lot, paint:{'fill-color':'#2563eb','fill-opacity':0.15} });
+      if (!map.getLayer('layer-lot-outline')) map.addLayer({ id:'layer-lot-outline', type:'line', source:SRC.lot, paint:{'line-color':'#1d4ed8','line-width':2} });
+      // constraints visual
+      addFill('layer-wetlands', SRC.wetlands, '#16a34a', 0.2);
+      addFill('layer-floods', SRC.floods, '#ef4444', 0.18);
+      addFill('layer-restricted', SRC.restricted, '#f59e0b', 0.25);
+      // streets/roads/blocks
+      if (!map.getLayer('layer-streets')) map.addLayer({ id:'layer-streets', type:'line', source:SRC.streets, paint:{'line-color':'#111827','line-width':1.5} });
+      addFill('layer-roads', SRC.roadsROW, '#9ca3af', 0.35);
+      addFill('layer-blocks', SRC.blocks, '#10b981', 0.15);
+    }
+
+    map.on('load', () => {
+      addBlankSources();
+
+      // FEMA NFHL & NWI as raster overlays (for visual context)
+      map.addSource('fema-wms', {
+        type: 'raster',
+        tiles: [
+          // WMS request (transparent) – FEMA NFHL
+          'https://hazards.fema.gov/gis/nfhl/services/public/NFHLWMS/MapServer/WMSServer?SERVICE=WMS&REQUEST=GetMap&FORMAT=image/png&TRANSPARENT=true&VERSION=1.1.1&LAYERS=0&STYLES=&SRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=1024&HEIGHT=1024'
+        ],
+        tileSize: 256
+      });
+      map.addLayer({ id:'fema-wms', type:'raster', source:'fema-wms', paint:{'raster-opacity':0.35} });
+
+      map.addSource('nwi-wms', {
+        type: 'raster',
+        tiles: [
+          'https://fwspublicservices.wim.usgs.gov/wetlandsmapservice/services/Wetlands/MapServer/WMSServer?SERVICE=WMS&REQUEST=GetMap&FORMAT=image/png&TRANSPARENT=true&VERSION=1.1.1&LAYERS=Wetlands&SRS=EPSG:3857&WIDTH=1024&HEIGHT=1024&BBOX={bbox-epsg-3857}'
+        ],
+        tileSize: 256
+      });
+      map.addLayer({ id:'nwi-wms', type:'raster', source:'nwi-wms', paint:{'raster-opacity':0.30} });
+    });
+
+    // --- UI wiring ---
+    document.getElementById('drawBtn').onclick = () => {
+      // polygon tool already visible; just a tip
+      alert('Click the polygon tool (top-left) and draw your lot.');
+    };
+
+    document.getElementById('addWktBtn').onclick = () => {
+      const wkt = document.getElementById('wktInput').value.trim();
+      if (!wkt) return;
+      const gj = wktToGeoJSON(wkt);
+      if (!gj) { alert('Invalid WKT'); return; }
+      setLot(gj);
+    };
+
+    // listen to draw create/update
+    map.on('draw.create', updateFromDraw);
+    map.on('draw.update', updateFromDraw);
+
+    function updateFromDraw(e){
+      const fc = Draw.getAll();
+      const poly = fc.features.find(f => f.geometry.type === 'Polygon');
+      if (!poly) return;
+      setLot(poly);
+    }
+
+    function setLot(geom){
+      // store polygon as FeatureCollection with id
+      const lotFC = { type:'FeatureCollection', features:[ { type:'Feature', properties:{}, geometry: geom.geometry ? geom.geometry : geom } ] };
+      map.getSource(SRC.lot).setData(lotFC);
+      // fit
+      const bbox = turf.bbox(lotFC);
+      map.fitBounds([[bbox[0],bbox[1]],[bbox[2],bbox[3]]], { padding: 20, duration: 400 });
+    }
+
+    // --- Fetch constraints ---
+    document.getElementById('fetchConstraintsBtn').onclick = async () => {
+      const lot = map.getSource(SRC.lot)._data;
+      if (!lot || !lot.features.length) { alert('Draw or add a lot first.'); return; }
+      setStatus('constraintsStatus', 'Fetching NWI + NFHL within lot…');
+      const wetlands = await queryNWI(lot);
+      const floods = await queryNFHL(lot);
+      map.getSource(SRC.wetlands).setData(wetlands || emptyFC());
+      map.getSource(SRC.floods).setData(floods || emptyFC());
+
+      // buffers
+      const lat = turf.centerOfMass(lot).geometry.coordinates[1];
+      const wetBufM = parseFloat(document.getElementById('wetBuf').value)||0;
+      const floBufM = parseFloat(document.getElementById('floodBuf').value)||0;
+      const wetBuf = wetlands && wetlands.features.length ? turf.buffer(wetlands, wetBufM/1000, {units:'kilometers'}) : null;
+      const floBuf = floods && floods.features.length ? turf.buffer(floods, floBufM/1000, {units:'kilometers'}) : null;
+      let restricted = null;
+      if (wetBuf && floBuf) restricted = turf.union(wetBuf, floBuf);
+      else restricted = wetBuf || floBuf;
+      map.getSource(SRC.restricted).setData(restricted || emptyFC());
+      setStatus('constraintsStatus', `Fetched: wetlands ${wetlands?.features?.length||0}, floods ${floods?.features?.length||0}.`);
+    };
+
+    // --- Generate Layout ---
+    document.getElementById('genBtn').onclick = () => {
+      const lot = map.getSource(SRC.lot)._data;
+      if (!lot || !lot.features.length) { alert('Draw or add a lot first.'); return; }
+      const level = document.getElementById('level').value;
+      const minArea = +document.getElementById('minArea').value;
+      const minWidth = +document.getElementById('minWidth').value;
+      const rowWidth = +document.getElementById('rowWidth').value;
+      const blockLen = +document.getElementById('blockLen').value;
+      const angle = +document.getElementById('angle').value;
+
+      const restricted = map.getSource(SRC.restricted)._data;
+      const buildable = subtractRestricted(lot, restricted);
+      map.getSource(SRC.blocks).setData(emptyFC()); // clear
+
+      // 1) generate street centerlines as a rotated line grid inside the lot bbox
+      const bbox = turf.bbox(buildable.features.length ? buildable : lot);
+      const spacing = blockLen; // meters between streets
+      const spacingDeg = metersToDegrees(spacing, turf.centerOfMass(lot).geometry.coordinates[1]);
+      const lines = lineGridRotated(bbox, spacingDeg, angle);
+      const clippedLines = clipLinesToPolygon(lines, buildable.features.length ? buildable : lot);
+      map.getSource(SRC.streets).setData(clippedLines);
+
+      // 2) buffer streets to ROW and subtract from buildable to get blocks
+      const rowKm = rowWidth/1000;
+      const roads = turf.buffer(clippedLines, rowKm, {units:'kilometers'});
+      map.getSource(SRC.roadsROW).setData(roads);
+
+      const blocks = differencePoly(buildable.features.length ? buildable : lot, roads);
+      map.getSource(SRC.blocks).setData(blocks);
+
+      // metrics
+      const lotArea = turf.area(lot);
+      const buildArea = turf.area(buildable);
+      const roadsArea = turf.area(roads);
+      const blocksArea = turf.area(blocks);
+      const pctBuildable = ((buildArea/lotArea)*100).toFixed(1);
+      const pctRoads = ((roadsArea/lotArea)*100).toFixed(1);
+      const m = `Lot: ${(lotArea/10000).toFixed(2)} ha | Buildable: ${pctBuildable}% | Roads: ${pctRoads}% | Blocks area: ${(blocksArea/10000).toFixed(2)} ha`;
+      document.getElementById('metrics').textContent = m;
+    };
+
+    // --- Export ---
+    document.getElementById('exportBtn').onclick = () => {
+      const data = {
+        lot: map.getSource(SRC.lot)._data,
+        wetlands: map.getSource(SRC.wetlands)._data,
+        floods: map.getSource(SRC.floods)._data,
+        restricted: map.getSource(SRC.restricted)._data,
+        streets: map.getSource(SRC.streets)._data,
+        roadsROW: map.getSource(SRC.roadsROW)._data,
+        blocks: map.getSource(SRC.blocks)._data
+      };
+      const blob = new Blob([JSON.stringify(data)], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'layout_outputs.json'; a.click();
+      URL.revokeObjectURL(url);
+    };
+
+    function setStatus(id, msg, cls='hint'){ const el = document.getElementById(id); el.textContent = msg; el.className = cls; }
+
+    function emptyFC(){ return { type:'FeatureCollection', features:[] } }
+
+    // --- ArcGIS Queries ---
+    async function queryNWI(lotFC){
+      // USFWS NWI MapServer layer=0 supports query with geometry in WGS84
+      const lotGeom = JSON.stringify(lotFC.features[0].geometry);
+      const url = 'https://fwspublicservices.wim.usgs.gov/wetlandsmapservice/rest/services/Wetlands/MapServer/0/query';
+      const params = new URLSearchParams({
+        f: 'geojson',
+        where: '1=1',
+        returnGeometry: 'true',
+        geometry: lotGeom,
+        geometryType: 'esriGeometryPolygon',
+        inSR: '4326',
+        spatialRel: 'esriSpatialRelIntersects',
+        outFields: '*'
+      });
+      try {
+        const r = await fetch(url + '?' + params.toString());
+        if (!r.ok) throw new Error('NWI fetch failed');
+        return await r.json();
+      } catch(e){ console.warn(e); return emptyFC(); }
+    }
+
+    async function queryNFHL(lotFC){
+      // FEMA NFHL MapServer — layer 28 (S_FLD_HAZ_AR) commonly holds flood hazard areas
+      const lotGeom = JSON.stringify(lotFC.features[0].geometry);
+      const url = 'https://hazards.fema.gov/gis/nfhl/rest/services/public/NFHL/MapServer/28/query';
+      const params = new URLSearchParams({
+        f: 'geojson',
+        where: '1=1',
+        returnGeometry: 'true',
+        geometry: lotGeom,
+        geometryType: 'esriGeometryPolygon',
+        inSR: '4326',
+        spatialRel: 'esriSpatialRelIntersects',
+        outFields: '*'
+      });
+      try {
+        const r = await fetch(url + '?' + params.toString());
+        if (!r.ok) throw new Error('NFHL fetch failed');
+        return await r.json();
+      } catch(e){ console.warn(e); return emptyFC(); }
+    }
+
+    // --- Geometry ops with polygon-clipping ---
+    function subtractRestricted(lotFC, restrictedFC){
+      if (!restrictedFC || !restrictedFC.features || !restrictedFC.features.length) return lotFC;
+      // union restricted into a single polygon using turf.union progressively (can be heavy)
+      let unioned = null;
+      for (const f of restrictedFC.features){ unioned = unioned ? turf.union(unioned, f) : f; }
+      if (!unioned) return lotFC;
+      return differencePoly(lotFC, unioned);
+    }
+
+    function differencePoly(aFC, bFC){
+      try {
+        const a = aFC.features[0].geometry;
+        const b = bFC.features[0].geometry;
+        const diff = polygonClipping.difference(a.coordinates, b.coordinates);
+        if (!diff || !diff.length) return emptyFC();
+        return { type:'FeatureCollection', features:[ { type:'Feature', properties:{}, geometry:{ type:'Polygon', coordinates: diff[0] } } ] };
+      } catch(e){ console.warn('difference failed', e); return aFC; }
+    }
+
+    // --- Line grid generation + clipping ---
+    function lineGridRotated(bbox, spacingDeg, angleDeg){
+      // build a horizontal line grid, then rotate by angle
+      const [minX, minY, maxX, maxY] = bbox;
+      const lines = [];
+      const pad = spacingDeg * 2;
+      for (let y = minY - pad; y <= maxY + pad; y += spacingDeg){
+        lines.push(turf.lineString([[minX - pad, y], [maxX + pad, y]]));
+      }
+      if (!angleDeg) return turf.featureCollection(lines);
+      const center = [(minX+maxX)/2, (minY+maxY)/2];
+      const rotated = lines.map(l => turf.transformRotate(l, angleDeg, { pivot: center }));
+      return turf.featureCollection(rotated);
+    }
+
+    function clipLinesToPolygon(linesFC, polyFC){
+      // keep only segments whose midpoints are inside poly
+      const poly = polyFC.features[0];
+      const segs = [];
+      turf.segmentEach(linesFC, (seg) => {
+        const mid = turf.midpoint(seg.geometry.coordinates[0], seg.geometry.coordinates[1]);
+        if (turf.booleanPointInPolygon(mid, poly)) segs.push(turf.lineString(seg.geometry.coordinates));
+      });
+      return turf.featureCollection(segs);
+    }
+
+    // --- WKT to GeoJSON (very tiny)
+    function wktToGeoJSON(wkt){
+      try {
+        const m = wkt.trim().match(/^POLYGON\s*\(\((.*)\)\)$/i);
+        if (!m) return null;
+        const coords = m[1].split(',').map(s => s.trim().split(/\s+/).map(Number));
+        return { type:'Polygon', coordinates:[ coords.map(([x,y])=>[x,y]) ] };
+      } catch(e){ return null; }
+    }
+
+    // Defaults per level
+    document.getElementById('level').addEventListener('change', e => {
+      const v = e.target.value;
+      if (v==='economy'){ setVals({minArea:450, minWidth:10, rowWidth:16, blockLen:140}); }
+      if (v==='mid'){ setVals({minArea:550, minWidth:12, rowWidth:18, blockLen:160}); }
+      if (v==='luxury'){ setVals({minArea:800, minWidth:15, rowWidth:20, blockLen:180}); }
+    });
+    function setVals(o){ for (const k in o){ document.getElementById(k).value = o[k]; } }
+  </script>
+</body>
+</html>
